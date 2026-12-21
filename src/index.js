@@ -107,13 +107,99 @@ export const cancelUpload = (cancelUploadId: string): Promise<boolean> => {
 };
 
 /*
+Sets the network timeout, in seconds (a positive integer), for uploads started after this call.
+  iOS: request timeout (time without data transferred) of the upload requests and of the background session.
+  Android: connect, write and read timeouts of the HTTP client (per-upload connectTimeout / writeTimeout /
+  readTimeout options still take precedence).
+
+Returns a promise with boolean true. Rejects if the value is not a positive integer.
+*/
+export const setNetworkTimeout = (seconds: number): Promise<boolean> => {
+  if (!Number.isInteger(seconds) || seconds <= 0) {
+    return Promise.reject(
+      new Error('Timeout must be a positive integer (seconds)'),
+    );
+  }
+  return NativeModule.setNetworkTimeout(seconds);
+};
+
+const MESSAGE_KEYS = ['message', 'error', 'detail', 'error_description', 'title', 'errors'];
+const MAX_MESSAGE_LENGTH = 500;
+
+const messageFromValue = (value: any, depth: number = 0): string | null => {
+  if (typeof value === 'string') {
+    return value.trim() || null;
+  }
+  if (depth >= 3 || value === null || typeof value !== 'object') {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    const parts = value.map(item => messageFromValue(item, depth + 1)).filter(Boolean);
+    return parts.length ? parts.join('; ') : null;
+  }
+  for (const key of MESSAGE_KEYS) {
+    if (!(key in value)) {
+      continue;
+    }
+    const nested = value[key];
+    // validation errors are often a map: { errors: { field: ['message'] } }
+    const message =
+      key === 'errors' && nested && typeof nested === 'object' && !Array.isArray(nested)
+        ? messageFromValue(Object.values(nested), depth + 1)
+        : messageFromValue(nested, depth + 1);
+    if (message) {
+      return message;
+    }
+  }
+  return null;
+};
+
+/*
+Extracts a human readable message from a response body sent by the back end:
+  JSON: the first of message / error / detail / error_description / title / errors
+  plain text: the text itself (up to 500 characters)
+Returns null if there is no message (empty body, HTML page, JSON without a message field...).
+*/
+export const extractServerMessage = (responseBody: any): string | null => {
+  if (typeof responseBody !== 'string' || !responseBody.trim()) {
+    return null;
+  }
+  const body = responseBody.trim();
+  let message;
+  try {
+    message = messageFromValue(JSON.parse(body));
+  } catch (e) {
+    message = body.startsWith('<') ? null : body; // not JSON: plain text, but not an HTML error page
+  }
+  if (message && message.length > MAX_MESSAGE_LENGTH) {
+    message = message.slice(0, MAX_MESSAGE_LENGTH) + '…';
+  }
+  return message;
+};
+
+// Adds `serverMessage` to error / completed events, and makes `error` the back end's message when there is one.
+const withServerMessage = (eventType: UploadEvent, data: any) => {
+  if (!data || (eventType !== 'error' && eventType !== 'completed')) {
+    return data;
+  }
+  const serverMessage = extractServerMessage(data.responseBody);
+  const result = { ...data, serverMessage };
+  if (eventType === 'error' && serverMessage) {
+    result.error = serverMessage;
+  }
+  return result;
+};
+
+/*
 Listens for the given event on the given upload ID (resolved from startUpload).
 If you don't supply a value for uploadId, the event will fire for all uploads.
 Events (id is always the upload ID):
   progress - { id: string, progress: int (0-100) }
-  error - { id: string, error: string }
+  error - { id: string, error: string, serverMessage: string | null, responseCode?: number, responseBody?: string | null, responseHeaders?: {} }
+    `error` is the message sent by the back end when the server answered with an error status (4xx/5xx), otherwise the
+    native error text. `responseCode` / `responseBody` / `responseHeaders` are only present for server responses.
   cancelled - { id: string, error: string }
-  completed - { id: string }
+  completed - { id: string, responseCode: number, responseBody: string | null, responseHeaders: {}, serverMessage: string | null }
 */
 export const addListener = (
   eventType: UploadEvent,
@@ -122,7 +208,7 @@ export const addListener = (
 ) => {
   return DeviceEventEmitter.addListener(eventPrefix + eventType, data => {
     if (!uploadId || !data || !data.id || data.id === uploadId) {
-      listener(data);
+      listener(withServerMessage(eventType, data));
     }
   });
 };
@@ -158,4 +244,6 @@ export default {
   getFileInfo,
   getUploadById,
   getUploadsList,
+  setNetworkTimeout,
+  extractServerMessage,
 };

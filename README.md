@@ -214,6 +214,22 @@ Cancels an upload.
 
 Returns a Promise that resolves to an boolean indicating whether the upload was cancelled.
 
+### getUploadById(uploadId)
+
+Returns a Promise that resolves to the status of an active upload, or `null` if there is no active upload with this ID:
+`{ id, progress (0-100), state: 'pending' | 'running' | 'cancelling', bytesSent, totalBytes }`
+
+### getUploadsList()
+
+Returns a Promise that resolves to an array of the statuses (same shape as above) of all active uploads.
+
+### setNetworkTimeout(seconds)
+
+Sets the network timeout for uploads started after the call. `seconds` must be a positive integer, otherwise the Promise rejects.
+
+* iOS: request timeout (time without data transferred), applied to every new upload request and to the background session.
+* Android: connect, write and read timeouts of the HTTP client. The per-upload `connectTimeout`, `writeTimeout` and `readTimeout` options of `startUpload` take precedence.
+
 ### addListener(eventType, uploadId, listener)
 
 Adds an event listener, possibly confined to a single upload.
@@ -244,7 +260,13 @@ Event Data
 |Name|Type|Required|Description|
 |---|---|---|---|
 |`id`|string|Required|The ID of the upload.|
-|`error`|string|Required|Error message.|
+|`error`|string|Required|The message sent by the back end when the server answered with an error status (4xx/5xx), otherwise the native error text.|
+|`serverMessage`|string \| null|Required|Message extracted from the response body (JSON `message` / `error` / `detail` / `error_description` / `title` / `errors`, or plain text), `null` if there is none.|
+|`responseCode`|number|Only for server responses|HTTP status code received.|
+|`responseBody`|string \| null|Only for server responses|HTTP response body.|
+|`responseHeaders`|object|Only for server responses|HTTP response headers, names in lower case.|
+
+An HTTP status of 400 or more is reported as `error` on both platforms (not as `completed`).
 
 ### completed
 
@@ -253,9 +275,10 @@ Event Data
 |Name|Type|Required|Description|
 |---|---|---|---|
 |`id`|string|Required|The ID of the upload.|
-|`responseCode`|string|Required|HTTP status code received|
-|`responseBody`|string|Required|HTTP response body|
-|`responseHeaders`|string|Required|HTTP response headers (Android)|
+|`responseCode`|number|Required|HTTP status code received|
+|`responseBody`|string \| null|Required|HTTP response body|
+|`responseHeaders`|object|Required|HTTP response headers, names in lower case|
+|`serverMessage`|string \| null|Required|Message extracted from the response body, `null` if there is none.|
 
 ### cancelled
 
@@ -264,6 +287,8 @@ Event Data
 |Name|Type|Required|Description|
 |---|---|---|---|
 |`id`|string|Required|The ID of the upload.|
+
+Fired on both platforms when an upload is cancelled with `cancelUpload`.
 
 # Customizing Android Build Properties
 You may want to customize the `compileSdk, buildToolsVersion, and targetSdkVersion` versions used by this package.  For that, add this to `android/build.gradle`:

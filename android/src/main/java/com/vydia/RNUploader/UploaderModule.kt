@@ -79,9 +79,11 @@ class UploaderModule(private val reactContext: ReactApplicationContext) :
     val followRedirects = options.optional("followRedirects", ReadableType.Boolean, "a boolean") { getBoolean(it) } ?: true
     val followSslRedirects = options.optional("followSslRedirects", ReadableType.Boolean, "a boolean") { getBoolean(it) } ?: true
     val retryOnConnectionFailure = options.optional("retryOnConnectionFailure", ReadableType.Boolean, "a boolean") { getBoolean(it) } ?: true
-    val connectTimeout = options.optional("connectTimeout", ReadableType.Number, "a number") { getInt(it) } ?: 15
-    val writeTimeout = options.optional("writeTimeout", ReadableType.Number, "a number") { getInt(it) } ?: 30
-    val readTimeout = options.optional("readTimeout", ReadableType.Number, "a number") { getInt(it) } ?: 30
+    // Per-upload options win over the global `setNetworkTimeout` value, which wins over the defaults.
+    val globalTimeout = networkTimeoutSeconds
+    val connectTimeout = options.optional("connectTimeout", ReadableType.Number, "a number") { getInt(it) } ?: globalTimeout ?: 15
+    val writeTimeout = options.optional("writeTimeout", ReadableType.Number, "a number") { getInt(it) } ?: globalTimeout ?: 30
+    val readTimeout = options.optional("readTimeout", ReadableType.Number, "a number") { getInt(it) } ?: globalTimeout ?: 30
 
     // TODO: make 'cache' customizable
     UploadServiceConfig.httpStack = OkHttpStack(
@@ -252,6 +254,21 @@ class UploaderModule(private val reactContext: ReactApplicationContext) :
   }
 
   /**
+   * Sets the network timeout, in seconds (a positive integer), for uploads started after this call:
+   * connect, write and read timeouts of the HTTP client. Per-upload `connectTimeout` / `writeTimeout` /
+   * `readTimeout` options still take precedence.
+   */
+  @ReactMethod
+  fun setNetworkTimeout(seconds: Int, promise: Promise) {
+    if (seconds <= 0) {
+      promise.reject(IllegalArgumentException("Timeout must be a positive integer (seconds)"))
+      return
+    }
+    networkTimeoutSeconds = seconds
+    promise.resolve(true)
+  }
+
+  /**
    * Cancels a file upload by ID.
    */
   @ReactMethod
@@ -302,6 +319,10 @@ class UploaderModule(private val reactContext: ReactApplicationContext) :
   override fun onHostDestroy() = Unit
 
   private companion object {
+    // Process-wide, so it survives a React Native reload (the module instance is recreated).
+    @Volatile
+    var networkTimeoutSeconds: Int? = null
+
     const val NAME = "RNFileUploader"
     const val TAG = "UploaderBridge"
     const val DEFAULT_NOTIFICATION_CHANNEL = "BackgroundUploadChannel"

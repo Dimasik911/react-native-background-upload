@@ -6,6 +6,8 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule.RCTDeviceEventEmitter
 import net.gotev.uploadservice.data.UploadInfo
+import net.gotev.uploadservice.exceptions.UploadError
+import net.gotev.uploadservice.exceptions.UserCancelledUploadException
 import net.gotev.uploadservice.network.ServerResponse
 import net.gotev.uploadservice.observer.request.RequestObserverDelegate
 
@@ -20,9 +22,24 @@ class GlobalRequestObserverDelegate(
   override fun onCompletedWhileNotObserving() = Unit
 
   override fun onError(context: Context, uploadInfo: UploadInfo, exception: Throwable) {
+    UploadRegistry.onFinished(uploadInfo.uploadId)
+
+    if (exception is UserCancelledUploadException) {
+      val params = Arguments.createMap().apply { putString("id", uploadInfo.uploadId) }
+      sendEvent("cancelled", params)
+      return
+    }
+
     val params = Arguments.createMap().apply {
       putString("id", uploadInfo.uploadId)
-      putString("error", exception.message ?: "Unknown exception")
+      if (exception is UploadError) {
+        // The server answered with an error status (4xx/5xx): pass the whole response through,
+        // so JS can show the message sent by the back end.
+        putString("error", "HTTP ${exception.serverResponse.code}")
+        putServerResponse(exception.serverResponse)
+      } else {
+        putString("error", exception.message ?: "Unknown exception")
+      }
     }
     sendEvent("error", params)
   }
@@ -42,16 +59,21 @@ class GlobalRequestObserverDelegate(
   }
 
   override fun onSuccess(context: Context, uploadInfo: UploadInfo, serverResponse: ServerResponse) {
-    val headers = Arguments.createMap().apply {
-      serverResponse.headers.forEach { (key, value) -> putString(key, value) }
-    }
+    UploadRegistry.onFinished(uploadInfo.uploadId)
     val params = Arguments.createMap().apply {
       putString("id", uploadInfo.uploadId)
-      putInt("responseCode", serverResponse.code)
-      putString("responseBody", serverResponse.bodyString)
-      putMap("responseHeaders", headers)
+      putServerResponse(serverResponse)
     }
     sendEvent("completed", params)
+  }
+
+  private fun WritableMap.putServerResponse(serverResponse: ServerResponse) {
+    val headers = Arguments.createMap().apply {
+      serverResponse.headers.forEach { (key, value) -> putString(key.lowercase(), value) }
+    }
+    putInt("responseCode", serverResponse.code)
+    putString("responseBody", serverResponse.bodyString)
+    putMap("responseHeaders", headers)
   }
 
   private fun sendEvent(eventName: String, params: WritableMap) {

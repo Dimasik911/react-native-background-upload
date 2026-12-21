@@ -20,13 +20,26 @@ declare module "react-native-background-upload" {
     }
 
     export interface ErrorData extends EventData {
+        /**
+         * The message sent by the back end when the server answered with an error status (4xx/5xx),
+         * otherwise the native error text.
+         */
         error: string
+        /** Message extracted from the response body, or `null` */
+        serverMessage: string | null
+        /** Present when the server answered with an error status */
+        responseCode?: number
+        responseBody?: string | null
+        responseHeaders?: { [name: string]: string }
     }
 
     export interface CompletedData extends EventData {
-
         responseCode: number
-        responseBody: string
+        responseBody: string | null
+        /** Header names are lower-cased */
+        responseHeaders: { [name: string]: string }
+        /** Message extracted from the response body, or `null` */
+        serverMessage: string | null
     }
     export type FileInfo = {
         name: string
@@ -129,6 +142,13 @@ declare module "react-native-background-upload" {
         static addListener(event: 'cancelled', uploadId: uploadId | null, callback: (data: EventData) => void): EventSubscription
         static getFileInfo(path: string): Promise<FileInfo>
         static cancelUpload(uploadId: uploadId): Promise<boolean>
+        /**
+         * Sets the network timeout, in seconds (positive integer), for uploads started after this call.
+         * iOS: request timeout of the upload requests. Android: connect, write and read timeouts.
+         */
+        static setNetworkTimeout(seconds: number): Promise<boolean>
+        /** Extracts a human readable message from a back end response body, or `null`. */
+        static extractServerMessage(responseBody: string | null | undefined): string | null
         /** Status of an active upload, or `null` if there is no active upload with this ID. */
         static getUploadById(uploadId: uploadId): Promise<UploadStatus | null>
         /** Statuses of all active uploads. */

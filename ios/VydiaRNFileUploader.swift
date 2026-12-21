@@ -28,6 +28,9 @@ final class UploadSessionManager: NSObject, URLSessionDataDelegate {
   static let shared = UploadSessionManager()
 
   static let backgroundSessionId = "ReactNativeBackgroundUpload"
+  private static let timeoutDefaultsKey = "RNBackgroundUpload.networkTimeout"
+  private static let terminalEvents: Set<String> = ["RNFileUploader-completed", "RNFileUploader-error", "RNFileUploader-cancelled"]
+  private static let maxPendingEvents = 100
 
   private let lock = NSLock()
   private var _session: URLSession?
@@ -35,12 +38,39 @@ final class UploadSessionManager: NSObject, URLSessionDataDelegate {
   private var backgroundCompletionHandler: (() -> Void)?
   private var nextUploadId: UInt = 0
 
-  /// Called with `(eventName, body)`; set by the module while JS is observing.
-  var eventSink: ((String, [String: Any]) -> Void)? {
-    get { lock.sync { _eventSink } }
-    set { lock.sync { _eventSink = newValue } }
+  /// Network timeout in seconds, set from JS with `setNetworkTimeout`. Persisted, because iOS may relaunch
+  /// the app in the background and recreate the session before JS runs. `nil` means the system default.
+  var networkTimeout: Int? {
+    get {
+      let value = UserDefaults.standard.integer(forKey: Self.timeoutDefaultsKey)
+      return value > 0 ? value : nil
+    }
+    set { UserDefaults.standard.set(newValue ?? 0, forKey: Self.timeoutDefaultsKey) }
   }
-  private var _eventSink: ((String, [String: Any]) -> Void)?
+
+  /// Called with `(eventName, body)` and returns whether the event was delivered to JS.
+  /// Set by the module while JS is observing.
+  private var eventSink: ((String, [String: Any]) -> Bool)?
+  // Terminal events that happened while JS was not observing (e.g. uploads finished while the app was
+  // not running); delivered as soon as a sink is attached, so completions are not lost.
+  private var pendingEvents: [(String, [String: Any])] = []
+
+  func attachEventSink(_ sink: @escaping (String, [String: Any]) -> Bool) {
+    lock.sync { eventSink = sink }
+    // Give JS listeners a moment to be set up, same as for live events.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+      guard let self else { return }
+      let pending = self.lock.sync { () -> [(String, [String: Any])] in
+        defer { self.pendingEvents.removeAll() }
+        return self.pendingEvents
+      }
+      pending.forEach { self.deliver($0.0, $0.1) }
+    }
+  }
+
+  func detachEventSink() {
+    lock.sync { eventSink = nil }
+  }
 
   var session: URLSession {
     lock.lock()
@@ -48,15 +78,16 @@ final class UploadSessionManager: NSObject, URLSessionDataDelegate {
     if let session = _session { return session }
 
     let configuration = URLSessionConfiguration.background(withIdentifier: Self.backgroundSessionId)
-    // Enforce a timeout: otherwise we never get an error if the server times out.
-    configuration.timeoutIntervalForResource = 10 * 60
+    // Enforce timeouts: otherwise we never get an error if the server times out.
+    let timeout = TimeInterval(networkTimeout ?? 0)
+    if timeout > 0 {
+      configuration.timeoutIntervalForRequest = timeout
+    }
+    configuration.timeoutIntervalForResource = max(10 * 60, timeout)
     let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     _session = session
     return session
   }
-
-  /// Returns the existing session without creating one.
-  var existingSession: URLSession? { lock.sync { _session } }
 
   func makeUploadId() -> String {
     lock.sync {
@@ -108,12 +139,17 @@ final class UploadSessionManager: NSObject, URLSessionDataDelegate {
       body["responseBody"] = NSNull()
     }
 
-    MultipartBodyWriter.removeBodyFile(forUploadId: uploadId)
+    MultipartBodyWriter.removeTemporaryFiles(forUploadId: uploadId)
 
     if let error {
       body["error"] = error.localizedDescription
       let isCancelled = (error as NSError).code == NSURLErrorCancelled
       emit(isCancelled ? "RNFileUploader-cancelled" : "RNFileUploader-error", body)
+    } else if let response, response.statusCode >= 400 {
+      // The server answered with an error status: report it as an error (as Android does),
+      // together with the response, so JS can show the message sent by the back end.
+      body["error"] = "HTTP \(response.statusCode)"
+      emit("RNFileUploader-error", body)
     } else {
       emit("RNFileUploader-completed", body)
     }
@@ -158,7 +194,18 @@ final class UploadSessionManager: NSObject, URLSessionDataDelegate {
   /// Emits an event after a short delay, to give JS listeners time to be set up.
   private func emit(_ name: String, _ body: [String: Any]) {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-      self?.eventSink?(name, body)
+      self?.deliver(name, body)
+    }
+  }
+
+  private func deliver(_ name: String, _ body: [String: Any]) {
+    let sink = lock.sync { eventSink }
+    if let sink, sink(name, body) { return }
+    // Nobody is listening: keep terminal events (not progress) for later.
+    guard Self.terminalEvents.contains(name) else { return }
+    lock.sync {
+      pendingEvents.append((name, body))
+      if pendingEvents.count > Self.maxPendingEvents { pendingEvents.removeFirst() }
     }
   }
 }
@@ -178,9 +225,21 @@ enum MultipartBodyWriter {
     return directory.appendingPathComponent("\(safeId).multipart")
   }
 
+  /// Where a copy of a photo-library asset is stored while it is being uploaded.
+  static func assetCopyURL(forUploadId uploadId: String) -> URL {
+    bodyFileURL(forUploadId: uploadId).deletingPathExtension().appendingPathExtension("asset")
+  }
+
   static func removeBodyFile(forUploadId uploadId: String) {
     guard !uploadId.isEmpty else { return }
     try? FileManager.default.removeItem(at: bodyFileURL(forUploadId: uploadId))
+  }
+
+  /// Removes everything created on disk for an upload (multipart body, copied asset).
+  static func removeTemporaryFiles(forUploadId uploadId: String) {
+    guard !uploadId.isEmpty else { return }
+    removeBodyFile(forUploadId: uploadId)
+    try? FileManager.default.removeItem(at: assetCopyURL(forUploadId: uploadId))
   }
 
   static func write(
@@ -254,9 +313,10 @@ final class VydiaRNFileUploader: RCTEventEmitter {
 
   override func startObserving() {
     isObserving = true
-    UploadSessionManager.shared.eventSink = { [weak self] name, body in
-      guard let self, self.isObserving, self.bridge != nil else { return }
+    UploadSessionManager.shared.attachEventSink { [weak self] name, body in
+      guard let self, self.isObserving, self.bridge != nil else { return false }
       self.sendEvent(withName: name, body: body)
+      return true
     }
     // JS is ready to receive events: (re)create the background session so iOS
     // delivers tasks that completed while the app was not running.
@@ -265,7 +325,7 @@ final class VydiaRNFileUploader: RCTEventEmitter {
 
   override func stopObserving() {
     isObserving = false
-    UploadSessionManager.shared.eventSink = nil
+    UploadSessionManager.shared.detachEventSink()
   }
 
   // MARK: File info
@@ -301,7 +361,7 @@ final class VydiaRNFileUploader: RCTEventEmitter {
   // MARK: Upload
 
   /// Copies a PHAsset into a temp file so it can be uploaded (asset library URLs can't be uploaded directly).
-  private func copyAssetToFile(_ assetUrl: String, completion: @escaping (Result<String, Error>) -> Void) {
+  private func copyAssetToFile(_ assetUrl: String, uploadId: String, completion: @escaping (Result<String, Error>) -> Void) {
     guard
       let url = URL(string: assetUrl),
       let asset = PHAsset.fetchAssets(withALAssetURLs: [url], options: nil).lastObject,
@@ -315,7 +375,10 @@ final class VydiaRNFileUploader: RCTEventEmitter {
       return
     }
 
-    let destination = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+    // Stored per upload, so it is deleted when the upload ends.
+    let destination = MultipartBodyWriter.assetCopyURL(forUploadId: uploadId)
+    try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? FileManager.default.removeItem(at: destination)
     let options = PHAssetResourceRequestOptions()
     options.isNetworkAccessAllowed = true
 
@@ -345,6 +408,9 @@ final class VydiaRNFileUploader: RCTEventEmitter {
 
     var request = URLRequest(url: requestUrl)
     request.httpMethod = options["method"] as? String ?? "POST"
+    if let timeout = manager.networkTimeout {
+      request.timeoutInterval = TimeInterval(timeout)
+    }
 
     if let headers = options["headers"] as? [String: Any] {
       for (key, value) in headers {
@@ -357,7 +423,14 @@ final class VydiaRNFileUploader: RCTEventEmitter {
     }
 
     let isMultipart = (options["type"] as? String ?? "raw") == "multipart"
-    let parameters = options["parameters"] as? [String: String] ?? [:]
+    var parameters: [String: String] = [:]
+    for (key, value) in options["parameters"] as? [String: Any] ?? [:] {
+      if let string = value as? String {
+        parameters[key] = string
+      } else if let number = value as? NSNumber {
+        parameters[key] = number.stringValue
+      }
+    }
     if !isMultipart, !parameters.isEmpty {
       reject(rejectCode, "Parameters supported only in multipart type", nil)
       return
@@ -381,8 +454,12 @@ final class VydiaRNFileUploader: RCTEventEmitter {
           )
           task = manager.session.uploadTask(with: request, fromFile: bodyFile)
         } else {
-          guard let fileURL = URL(string: fileURI) else {
+          guard let fileURL = URL(string: fileURI), fileURL.isFileURL else {
             reject(rejectCode, "Invalid file path", nil)
+            return
+          }
+          guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            reject(rejectCode, "File not found: \(fileURL.path)", nil)
             return
           }
           task = manager.session.uploadTask(with: request, fromFile: fileURL)
@@ -392,13 +469,13 @@ final class VydiaRNFileUploader: RCTEventEmitter {
         task.resume()
         resolve(uploadId)
       } catch {
-        MultipartBodyWriter.removeBodyFile(forUploadId: uploadId)
+        MultipartBodyWriter.removeTemporaryFiles(forUploadId: uploadId)
         reject(rejectCode, error.localizedDescription, error)
       }
     }
 
     if path.hasPrefix("assets-library") {
-      copyAssetToFile(path) { result in
+      copyAssetToFile(path, uploadId: uploadId) { result in
         switch result {
         case .success(let tempFileUrl):
           enqueue(tempFileUrl)
@@ -411,10 +488,22 @@ final class VydiaRNFileUploader: RCTEventEmitter {
     }
   }
 
+  /// Sets the network timeout, in seconds (a positive integer), for uploads started after this call.
+  /// Applied to every new request; also applied to the background session when it is (re)created.
+  @objc(setNetworkTimeout:resolve:reject:)
+  func setNetworkTimeout(_ seconds: Double, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
+    guard seconds >= 1, seconds == seconds.rounded(), seconds < Double(Int32.max) else {
+      reject(rejectCode, "Timeout must be a positive integer (seconds)", nil)
+      return
+    }
+    UploadSessionManager.shared.networkTimeout = Int(seconds)
+    resolve(true)
+  }
+
   /// Cancels an upload by ID. Fires the "cancelled" event once the task is cancelled.
   @objc(cancelUpload:resolve:reject:)
   func cancelUpload(_ uploadId: String, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
-    UploadSessionManager.shared.existingSession?.getTasksWithCompletionHandler { _, uploadTasks, _ in
+    UploadSessionManager.shared.session.getTasksWithCompletionHandler { _, uploadTasks, _ in
       uploadTasks.filter { $0.taskDescription == uploadId }.forEach { $0.cancel() }
     }
     resolve(true)
