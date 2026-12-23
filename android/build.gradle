@@ -1,8 +1,9 @@
-// AGP 9+ ships built-in Kotlin support and rejects the standalone Kotlin plugin.
+// AGP 9+ ships built-in Kotlin support and rejects the standalone Kotlin plugin,
+// unless the app opts out with android.builtInKotlin=false.
 def agpMajorVersion = com.android.Version.ANDROID_GRADLE_PLUGIN_VERSION.tokenize('.').first().toInteger()
 
 apply plugin: 'com.android.library'
-if (agpMajorVersion < 9) {
+if (agpMajorVersion < 9 || project.findProperty('android.builtInKotlin')?.toString() == 'false') {
     apply plugin: 'kotlin-android'
 }
 
